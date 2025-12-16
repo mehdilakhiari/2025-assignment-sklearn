@@ -59,6 +59,7 @@ from sklearn.model_selection import BaseCrossValidator
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.multiclass import check_classification_targets
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +83,11 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y, reset=True)
+        check_classification_targets(y)
+        self.X_ = X
+        self.y_ = np.asarray(y)
+        self.classes_ = np.unique(self.y_)
         return self
 
     def predict(self, X):
@@ -97,7 +103,29 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+        k = self.n_neighbors
+        n_train = self.X_.shape[0]
+        if k < 1:
+            raise ValueError("n_neighbors must be >= 1.")
+        if k > n_train:
+            raise ValueError(
+                "k is greater than number of training samples."
+            )
+        distance = pairwise_distances(X, self.X_, metric='euclidean')
+        idx = np.argsort(distance, axis=1)[:, :k]
+        neigh_labels = self.y_[idx]
+
+        def row_mode(row):
+            vals, counts = np.unique(row, return_counts=True)
+            return vals[np.argmax(counts)]
+
+        if k == 1:
+            y_pred = neigh_labels[:, 0]
+        else:
+            y_pred = np.apply_along_axis(row_mode, 1, neigh_labels)
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +143,10 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        check_is_fitted(self)
+        X, y = validate_data(self, X, y, reset=False)
+        y_pred = self.predict(X)
+        return float(np.mean(y_pred == y))
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +186,28 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col != "index":
+            if not isinstance(X, pd.DataFrame):
+                raise ValueError("X is not a data frame")
+            if self.time_col not in X.columns:
+                raise ValueError(f"Column {self.time_col} not found in X")
+            time_values = X[self.time_col]
+            if not pd.api.types.is_datetime64_any_dtype(time_values):
+                raise ValueError("time_col is not a datetime")
+        else:
+            if hasattr(X, "index"):
+                time_values = X.index
+            elif y is not None and hasattr(y, "index"):
+                time_values = y.index
+            else:
+                raise ValueError("No datetime index found")
+
+            time_values = pd.Series(time_values)
+            if not pd.api.types.is_datetime64_any_dtype(time_values):
+                raise ValueError("index is not a datetime")
+        months = pd.Series(time_values).dt.to_period("M")
+        unique_months = pd.PeriodIndex(months.dropna().unique()).sort_values()
+        return max(len(unique_months) - 1, 0)
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +229,39 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col != "index":
+            if not isinstance(X, pd.DataFrame):
+                raise ValueError("X is not a data frame")
+            if self.time_col not in X.columns:
+                raise ValueError(f"Column {self.time_col} not found in X")
+            time_values = X[self.time_col]
+            if not pd.api.types.is_datetime64_any_dtype(time_values):
+                raise ValueError("time_col is not a datetime")
+            time_values = pd.Series(time_values)
+        else:
+            if hasattr(X, "index"):
+                time_values = pd.Series(X.index)
+            elif y is not None and hasattr(y, "index"):
+                time_values = pd.Series(y.index)
+            else:
+                raise ValueError("No datetime index found")
+            if not pd.api.types.is_datetime64_any_dtype(time_values):
+                raise ValueError("index is not a datetime")
+        order = np.argsort(time_values.to_numpy())
+        time_sorted = time_values.iloc[order].reset_index(drop=True)
+        months_sorted = time_sorted.dt.to_period("M")
 
-        n_samples = X.shape[0]
-        n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+        unique_months = pd.PeriodIndex(
+            months_sorted.dropna().unique()).sort_values()
+
+        for i in range(len(unique_months) - 1):
+            m_train = unique_months[i]
+            m_test = unique_months[i + 1]
+
+            train_mask = (months_sorted == m_train).to_numpy()
+            test_mask = (months_sorted == m_test).to_numpy()
+
+            idx_train = order[train_mask]
+            idx_test = order[test_mask]
+
+            yield idx_train, idx_test
